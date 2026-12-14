@@ -857,6 +857,84 @@ def test_the_linked_cloth_card_shows_dcts_details_and_picture(tmp_path, dct, api
     assert ctrl.card_info().linked and ctrl.card_info().name == ""  # never selected: the card says so
 
 
+def other_focused() -> Dict[str, object]:
+    """The cloth of OTHER as Durty Cloth Tool reports it when it is selected there."""
+    return dict(FOCUSED, clothId=OTHER["clothId"], name="uppr_001_u", selectedTextureId=OTHER["textureId"],
+                textures=[{"textureId": OTHER["textureId"], "name": "uppr_diff_001_a_uni"}], gender="male")
+
+
+def thumbnail_requests(dct: FakeDct) -> List[Dict[str, object]]:
+    return [m for m in dct.received if m.get("type") == "item.thumbnail"]
+
+
+def test_a_context_snapshot_older_than_the_newest_event_is_dropped(tmp_path, dct, api, stores):
+    """Durty Cloth Tool answers the context request and sends its events separately: a snapshot read before a
+    selection change can arrive after that change's event.selection, and must not undo it."""
+    dct.on_assist = api.approve
+    dct.focused = FOCUSED
+    dct.hold_types = {"context.get"}
+    ctrl = make_controller(tmp_path, dct, api, stores)
+    ctrl.connect()
+    drive(ctrl, lambda: ctrl.ready and len(dct.held) == 1)
+    dct.broadcast({"type": "event.project", "id": "prj1", "project": {"name": "Sample Clothing"}})
+    dct.broadcast({"type": "event.selection", "id": "sel1", "focused": other_focused()})
+    drive(ctrl, lambda: ctrl.focused is not None and ctrl.focused["name"] == "uppr_001_u")
+    dct.hold_types = set()
+    assert dct.release_held() == 1  # the snapshot still names jbib_003_u
+    for _ in range(40):
+        ctrl.poll()
+        time.sleep(0.005)
+    assert ctrl.focused["name"] == "uppr_001_u" and ctrl.project == {"name": "Sample Clothing"}
+
+
+def test_a_repeated_project_event_keeps_the_cloth_details_and_picture(tmp_path, dct, api, stores):
+    """Durty Cloth Tool 4.0.6 and earlier send event.project with every context change: the same project again
+    forgets nothing and asks for no picture again; another project does both."""
+    ctrl, _ = documents_controller(tmp_path, dct, api, stores)
+    dct.broadcast({"type": "event.selection", "id": "sel2", "focused": other_focused()})
+    drive(ctrl, lambda: ctrl.focused["name"] == "uppr_001_u")
+    dct.broadcast({"type": "event.selection", "id": "sel3", "focused": FOCUSED})
+    drive(ctrl, lambda: ctrl.focused["name"] == "jbib_003_u")
+    ctrl.linked_binding = lambda: OTHER
+    drive(ctrl, lambda: ctrl.thumbnail is not None and ctrl.thumbnail.binding == OTHER)
+    asked = len(thumbnail_requests(dct))
+
+    for number in range(3):
+        dct.broadcast({"type": "event.project", "id": f"prj{number}", "project": {"name": "Sample Clothing"}})
+        dct.broadcast({"type": "event.selection", "id": f"rel{number}", "focused": FOCUSED})
+    drive(ctrl, lambda: ctrl._context_events >= 8)
+    for _ in range(20):
+        ctrl.poll()
+        time.sleep(0.005)
+    assert ctrl.card_info().name == "uppr_001_u"  # still known though not selected in DCT
+    assert ctrl.thumbnail is not None and len(thumbnail_requests(dct)) == asked
+
+    dct.broadcast({"type": "event.project", "id": "prj9", "project": {"name": "Other Clothing"}})
+    drive(ctrl, lambda: ctrl.project == {"name": "Other Clothing"})
+    assert ctrl.card_info().name == ""  # another project: its clothes are other ones
+    drive(ctrl, lambda: len(thumbnail_requests(dct)) == asked + 1 and ctrl.thumbnail is not None)
+
+
+def test_an_unreadable_picture_is_asked_for_again_when_a_selection_names_its_cloth(tmp_path, dct, api, stores):
+    """A picture file Durty Cloth Tool cannot read stays without a picture, also through selections of other cloths;
+    once a selection names that cloth again (it may have been repaired), the picture is asked for once more."""
+    dct.fail["item.thumbnail"] = "unsupported-format"
+    ctrl, _ = documents_controller(tmp_path, dct, api, stores)
+    ctrl.linked_binding = lambda: BINDING
+    drive(ctrl, lambda: len(thumbnail_requests(dct)) == 1 and ctrl._thumbnail_unreadable)
+    dct.broadcast({"type": "event.selection", "id": "sel2", "focused": other_focused()})
+    drive(ctrl, lambda: ctrl.focused["name"] == "uppr_001_u")
+    for _ in range(20):
+        ctrl.poll()
+        time.sleep(0.005)
+    assert ctrl.thumbnail is None and len(thumbnail_requests(dct)) == 1
+
+    del dct.fail["item.thumbnail"]  # repaired outside the tool
+    dct.broadcast({"type": "event.selection", "id": "sel3", "focused": FOCUSED})
+    drive(ctrl, lambda: ctrl.thumbnail is not None)
+    assert len(thumbnail_requests(dct)) == 2
+
+
 def test_a_texture_opened_from_dct_is_accepted_bound_and_streamed(tmp_path, dct, api, stores):
     ctrl, documents = documents_controller(tmp_path, dct, api, stores)
     rgba = np.random.default_rng(9).integers(0, 256, size=(32, 64, 4), dtype=np.uint8)

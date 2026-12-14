@@ -1840,6 +1840,12 @@ class LinkController:
         self.on_thumbnail: Optional[Callable[[Optional[Thumbnail]], None]] = None
         self._thumbnail_key: Optional[tuple] = None
         self._thumbnail_request: Optional[Request] = None
+        #: The picture of the card's cloth is a file Durty Cloth Tool cannot read (``unsupported-format``): it is
+        #: asked for again only when a selection names that cloth or the cloth or variation changes.
+        self._thumbnail_unreadable = False
+        #: The event.selection and event.project messages handled, so a context snapshot asked for before the newest
+        #: one is dropped.
+        self._context_events = 0
         self._clothes: "collections.OrderedDict[str, Dict[str, Any]]" = collections.OrderedDict()
         self._model_import: Optional[_ModelImport] = None
         self._model_folders: Set[pathlib.Path] = set()
@@ -2651,6 +2657,7 @@ class LinkController:
         if pending is not None and not pending.done:
             return  # asked again once DCT answered
         self._thumbnail_key = key
+        self._thumbnail_unreadable = False
         self._set_thumbnail(None)
         if info is None or self.session is None or self.feature_problem(settings.FEATURE_SERVICES) is not None:
             return
@@ -2666,6 +2673,7 @@ class LinkController:
         if key != self._thumbnail_key or request.error is not None:
             return
         result = request.result()
+        self._thumbnail_unreadable = getattr(result, "code", None) == "unsupported-format"
         self._set_thumbnail(result if getattr(result, "ok", False) else None)
 
     def _set_thumbnail(self, thumbnail: Optional[Thumbnail]) -> None:
@@ -2709,16 +2717,22 @@ class LinkController:
             self.token_source.flow = None
         self.refresh_account()
         assert self.session is not None
-        self.session.context().add_done_callback(self._on_context)
+        asked_at = self._context_events
+        self.session.context().add_done_callback(lambda done: self._on_context(done, asked_at))
         self.touch()
 
-    def _on_context(self, request: Request) -> None:
-        if request.error is None:
-            message = request.result()
-            self.project = message.get("project")
-            self.focused = message.get("focused")
-            self._remember_cloth(self.focused)
-            self.touch()
+    def _on_context(self, request: Request, asked_at: Optional[int] = None) -> None:
+        if request.error is not None:
+            return
+        if asked_at is not None and asked_at != self._context_events:
+            # Durty Cloth Tool answers the context request and sends its context events separately: this snapshot
+            # was read before a change whose event.selection or event.project arrived first and holds the newer state.
+            return
+        message = request.result()
+        self._project_seen(message.get("project"))
+        self.focused = message.get("focused")
+        self._remember_cloth(self.focused)
+        self.touch()
 
     def _on_sign_in(self, prompt: SignInPrompt) -> None:
         self.sign_in_prompt = prompt
@@ -2752,17 +2766,37 @@ class LinkController:
         self.touch()
 
     def _on_selection(self, message: Dict[str, Any]) -> None:
+        self._context_events += 1
         self.focused = message.get("focused")
         self._remember_cloth(self.focused)
+        named = str((self.focused or {}).get("clothId") or "").lower()
+        if self._thumbnail_unreadable and self._thumbnail_key is not None and named == self._thumbnail_key[0]:
+            # The cloth is named again: its picture may have been repaired since, so it is asked for once more.
+            self._thumbnail_key = None
+            self._thumbnail_unreadable = False
         self.touch()
 
     def _on_project(self, message: Dict[str, Any]) -> None:
-        self.project = message.get("project")
-        if self.project is None:
+        # Durty Cloth Tool 4.0.6 and earlier send this with every context change: only another project (or none)
+        # counts, so the cloth details and the card's picture stay for the project already held.
+        self._context_events += 1
+        if self._project_seen(message.get("project")):
+            self._remember_cloth(self.focused)
+            self.touch()
+
+    def _project_seen(self, project: Optional[Dict[str, Any]]) -> bool:
+        """A project Durty Cloth Tool named; whether it is another one than the one held (by name, or none). What
+        it said about the last project's cloths does not hold for another one, and the card's picture is asked for
+        again."""
+        changed = (self.project or {}).get("name") != (project or {}).get("name")
+        self.project = project
+        if project is None:
             self.focused = None
-        self._clothes.clear()  # another project: its clothes are other ones
-        self._remember_cloth(self.focused)
-        self.touch()
+        if changed:
+            self._clothes.clear()
+            self._thumbnail_key = None
+            self._thumbnail_unreadable = False
+        return changed
 
     def _on_incompatible(self, message: Dict[str, Any]) -> None:
         self.incompatible = message

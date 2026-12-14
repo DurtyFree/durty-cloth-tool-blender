@@ -187,6 +187,14 @@ plugins. Its modules describe themselves in their docstrings; in short:
   settings; Custom Ped asks Durty Cloth Tool for the template list and the rig, then sends the rigged character as a
   GLB. Durty Cloth Tool answers with what the user asked for: cloths to open in Blender, the freemode skeleton built
   from the user's own game files, rig results.
+- **What is selected.** `LinkController` keeps the project and the cloth selected in Durty Cloth Tool from its
+  `event.project` and `event.selection` messages and the context it asks for after connecting. An `event.project`
+  counts as another project only when the project's name, or having no project, differs from the one held: Durty
+  Cloth Tool 4.0.6 and earlier send it with every selection change, and the same project again keeps the cloth details
+  and the card's picture. A context answer can arrive after a newer event: the add-on counts the events it handled and
+  drops a context answer it asked for before the newest one. A card picture Durty Cloth Tool cannot read
+  (`unsupported-format`) is asked for again when a selection names that cloth, so selecting the cloth again in Durty
+  Cloth Tool shows a picture repaired outside the tool.
 - **Fitting.** `fit.py` is the client of gta.clothing's fitting routes, used by `garment_fit.py`. It uploads only
   the clothing's triangles in ped space, its markers and the chosen options, after checking them against the
   service's size rules. A result's report carries warning codes, among them the repair notes `weights_repaired_*`
